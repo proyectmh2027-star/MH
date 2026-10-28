@@ -105,6 +105,7 @@ html[data-theme="dark"] .top-nav{background:rgba(11,16,38,.55)}
 #mapa{height:min(52svh,440px);border-radius:16px;border:1px solid var(--glass-border);z-index:1}
 .pin-naranja{width:15px;height:15px;background:var(--naranja);border:3px solid #fff;border-radius:50%;box-shadow:0 2px 8px rgba(0,0,0,.35)}
 .leaflet-popup-content{font-family:var(--body)}
+.mosaico-base{filter:grayscale(.85) brightness(1.04) contrast(.92)}
 #mapaReportes{height:56svh;border-radius:18px;border:1.5px solid var(--line);overflow:hidden;background:var(--gris)}
 .leyenda{display:flex;flex-wrap:wrap;gap:.5rem .9rem;margin:.4rem 0 1rem}
 .leyenda span{display:inline-flex;align-items:center;gap:.4rem;font-size:.85rem;color:var(--ink-soft)}
@@ -138,6 +139,15 @@ textarea{min-height:120px;resize:vertical}
 .btn.ghost{border-color:var(--line);color:var(--ink);background:transparent}
 .btn.ghost:hover{border-color:var(--accent);color:var(--accent)}
 .privacy{margin-top:1rem;font-size:.8rem;color:var(--ink-soft)}
+
+/* Fotos (uso interno) */
+.fotos-in{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+.fotos-fila{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center}
+.foto-mini{position:relative;width:84px;height:84px;border-radius:12px;overflow:hidden;border:1.5px solid var(--line);background:var(--bg)}
+.foto-mini img{width:100%;height:100%;object-fit:cover;display:block}
+.foto-mini button{position:absolute;top:4px;right:4px;width:26px;height:26px;border-radius:50%;border:0;background:rgba(20,24,43,.78);color:#fff;font-size:15px;line-height:26px;cursor:pointer;padding:0}
+.foto-mini.cargando::after{content:'…';position:absolute;inset:0;display:grid;place-items:center;font-weight:800;color:var(--ink-soft)}
+.fotos-nota{margin-top:.5rem;font-size:.8rem;color:var(--ink-soft);line-height:1.45}
 
 /* Estado del envío */
 .estado{display:none;margin-top:1.1rem;padding:1rem 1.2rem;border-radius:14px;font-weight:600;line-height:1.5}
@@ -254,6 +264,14 @@ footer{border-top:3px solid transparent;border-image:var(--grad) 1;padding:1.8re
             <input type="text" id="colonia" placeholder="Ej. Col. Independencia, frente a la escuela">
           </div>
           <div class="full">
+            <label for="fotosIn">Fotos del problema (opcional, hasta 3)</label>
+            <input type="file" id="fotosIn" class="fotos-in" accept="image/*" multiple>
+            <div class="fotos-fila" id="fotosFila">
+              <button class="btn ghost" id="btnFoto" type="button">📷 Tomar o elegir foto</button>
+            </div>
+            <p class="fotos-nota">Las fotos son de uso interno: no se publican en el mapa. Evita que aparezcan rostros, placas o documentos.</p>
+          </div>
+          <div class="full">
             <button class="btn primary" id="btnEnviar" type="submit">Enviar petición →</button>
           </div>
         </div>
@@ -307,11 +325,37 @@ const CONFIG = {
   zoom:      12
 };
 
+/* ===== Mapa base (sin API key) =====
+   OpenStreetMap: mosaicos hasta el zoom 19; en el 20 amplía los del 19.
+   Se desatura con CSS para que se vea limpio, como el estilo anterior.
+   Si OSM falla varias veces, o la página se abre como archivo local,
+   se usa Esri Light Gray. */
+function capaBase(mapaDestino){
+  const osm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{
+    maxNativeZoom:19, maxZoom:20, className:'mosaico-base',
+    attribution:'© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>'
+  });
+  const esri = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}',{
+    maxNativeZoom:16, maxZoom:20, attribution:'© Esri · © OpenStreetMap'
+  });
+  // Abierto como archivo (doble clic): OSM bloquea las peticiones sin sitio de origen,
+  // así que en ese caso se usa Esri directo, que no lo exige.
+  if(location.protocol === 'file:'){
+    esri.addTo(mapaDestino); mapaDestino.setMaxZoom(20); return esri;
+  }
+  let errores = 0, cambiado = false;
+  osm.on('tileerror', ()=>{
+    if(cambiado || ++errores < 4) return;
+    cambiado = true; mapaDestino.removeLayer(osm); esri.addTo(mapaDestino);
+  });
+  osm.addTo(mapaDestino);
+  mapaDestino.setMaxZoom(20);
+  return osm;
+}
+
 /* ================= Mapa ================= */
 const mapa = L.map('mapa',{scrollWheelZoom:false}).setView(CONFIG.centro, CONFIG.zoom);
-L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',{
-  attribution:'© OpenStreetMap · © CARTO',maxZoom:19
-}).addTo(mapa);
+capaBase(mapa);
 const icono = L.divIcon({className:'',html:'<div class="pin-naranja"></div>',iconSize:[15,15],iconAnchor:[8,8]});
 let marcador = null;
 
@@ -388,7 +432,69 @@ document.getElementById('btnUbicacion').addEventListener('click', ()=>{
 });
 setTimeout(()=>mapa.invalidateSize(),400);
 
+/* ================= Fotos (uso interno) =================
+   Se reducen en el teléfono a 1280 px y JPEG 0.7 (~150–400 KB).
+   Al redibujarlas en canvas se pierden los metadatos EXIF,
+   incluida la ubicación GPS del teléfono. */
+const FOTOS_MAX = 3, FOTO_LADO = 1280, FOTO_CALIDAD = 0.7;
+let fotos = [];   // [{id, b64}]
+const fotosIn = document.getElementById('fotosIn');
+const fotosFila = document.getElementById('fotosFila');
+const btnFoto = document.getElementById('btnFoto');
+
+function comprimirFoto(file){
+  return new Promise((ok, mal)=>{
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = ()=>{
+      const k = Math.min(1, FOTO_LADO / Math.max(img.naturalWidth, img.naturalHeight));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.naturalWidth * k);
+      c.height = Math.round(img.naturalHeight * k);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      ok(c.toDataURL('image/jpeg', FOTO_CALIDAD));
+    };
+    img.onerror = ()=>{ URL.revokeObjectURL(url); mal(new Error('formato')); };
+    img.src = url;
+  });
+}
+function pintarFotos(){
+  fotosFila.querySelectorAll('.foto-mini').forEach(n=>n.remove());
+  fotos.forEach(f=>{
+    const d = document.createElement('div');
+    d.className = 'foto-mini' + (f.b64 ? '' : ' cargando');
+    if(f.b64){
+      const im = document.createElement('img');
+      im.src = 'data:image/jpeg;base64,' + f.b64; im.alt = 'Foto adjunta';
+      const x = document.createElement('button');
+      x.type = 'button'; x.textContent = '×'; x.setAttribute('aria-label','Quitar foto');
+      x.onclick = ()=>{ fotos = fotos.filter(o=>o.id!==f.id); pintarFotos(); };
+      d.append(im, x);
+    }
+    fotosFila.insertBefore(d, btnFoto);
+  });
+  btnFoto.hidden = fotos.length >= FOTOS_MAX;
+}
+btnFoto.addEventListener('click', ()=>fotosIn.click());
+fotosIn.addEventListener('change', async ()=>{
+  const lista = [...fotosIn.files].slice(0, FOTOS_MAX - fotos.length);
+  fotosIn.value = '';
+  for(const file of lista){
+    const f = {id: Math.random().toString(36).slice(2), b64: ''};
+    fotos.push(f); pintarFotos();
+    try{ f.b64 = (await comprimirFoto(file)).split(',')[1]; }
+    catch(_){
+      fotos = fotos.filter(o=>o!==f);
+      alert('No se pudo leer esa imagen. Intenta con otra foto (JPG o PNG).');
+    }
+    pintarFotos();
+  }
+});
+function limpiarFotos(){ fotos = []; pintarFotos(); }
+
 /* ================= Envío ================= */
+let folioPendiente = null;
 function generarFolio(){
   const d=new Date();
   return 'P-'+d.getFullYear().toString().slice(2)+String(d.getMonth()+1).padStart(2,'0')+String(d.getDate()).padStart(2,'0')+'-'+Math.random().toString(36).slice(2,6).toUpperCase();
@@ -409,7 +515,8 @@ document.getElementById('formPeticion').addEventListener('submit', async e=>{
   if(!cat){ estado.className='estado err'; estado.textContent='Elige el tema de tu petición.'; return; }
 
   const p = marcador.getLatLng();
-  const folio = generarFolio();
+  // El folio se conserva si hay que reintentar: así un reintento no duplica la fila.
+  const folio = folioPendiente || (folioPendiente = generarFolio());
   const datos = {
     folio,
     fecha:       new Date().toLocaleString('es-MX'),
@@ -423,23 +530,38 @@ document.getElementById('formPeticion').addEventListener('submit', async e=>{
     mapa:        `https://www.google.com/maps?q=${p.lat.toFixed(6)},${p.lng.toFixed(6)}`
   };
 
+  if(fotos.some(f=>!f.b64)){
+    estado.className='estado err';
+    estado.textContent='Espera a que terminen de cargar las fotos.';
+    return;
+  }
+  fotos.forEach((f,i)=>{ datos['foto'+(i+1)] = f.b64; });
+
   const btn = document.getElementById('btnEnviar');
-  btn.disabled = true; btn.textContent = 'Enviando…';
+  btn.disabled = true; btn.textContent = fotos.length ? 'Enviando fotos…' : 'Enviando…';
 
   if(CONFIG.sheetsURL){
     try{
-      await fetch(CONFIG.sheetsURL, {
-        method:'POST', mode:'no-cors',
+      // form-urlencoded no requiere verificación CORS previa, así que podemos
+      // leer la respuesta y saber si de verdad se guardó.
+      const r = await fetch(CONFIG.sheetsURL, {
+        method:'POST', credentials:'omit', redirect:'follow',
         headers:{'Content-Type':'application/x-www-form-urlencoded'},
         body:new URLSearchParams(datos)
       });
+      const res = await r.json();
+      if(!res.ok) throw new Error(res.error || 'No se guardó');
       estado.className='estado ok';
       estado.innerHTML=`✅ ¡Petición registrada! Tu folio es <b>${folio}</b>.<small>Guárdalo para dar seguimiento. Gracias por levantar la mano.</small>`;
-      e.target.reset(); mapa.removeLayer(marcador); marcador=null;
+      folioPendiente=null;
+      e.target.reset(); mapa.removeLayer(marcador); marcador=null; limpiarFotos();
+      if(capaColonia){ mapa.removeLayer(capaColonia); capaColonia=null; }
+      coloniaAuto=false;
       document.getElementById('coordsTxt').textContent='Aún no has marcado un punto';
     }catch(err){
       estado.className='estado err';
-      estado.innerHTML='No pudimos registrar tu petición. Revisa tu conexión o envíala por WhatsApp.';
+      estado.innerHTML='No pudimos registrar tu petición. Revisa tu conexión e inténtalo de nuevo, o envíala por '+
+        `<a href="https://wa.me/${CONFIG.whatsapp}" target="_blank" rel="noopener" style="color:inherit">WhatsApp</a>.`;
     }
   }else{
     /* Respaldo: WhatsApp mientras se configura la hoja */
@@ -468,9 +590,7 @@ const CAT_COLORES = {
 const LIMITES_MUNICIPIO = L.latLngBounds([25.5238,-100.4346],[25.7972,-100.1970]);
 const mapaR = L.map('mapaReportes',{scrollWheelZoom:false});
 mapaR.fitBounds(LIMITES_MUNICIPIO.pad(0.03));
-L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',{
-  attribution:'© OpenStreetMap · © CARTO',maxZoom:19
-}).addTo(mapaR);
+capaBase(mapaR);
 const grupoReportes = L.markerClusterGroup({showCoverageOnHover:false, maxClusterRadius:55});
 mapaR.addLayer(grupoReportes);
 
